@@ -4,8 +4,8 @@ use crate::{
     ToggleCaseSensitive, ToggleIncludeIgnored, ToggleRegex, ToggleReplace, ToggleWholeWord,
     buffer_search::Deploy,
     search_bar::{
-        ActionButtonState, HistoryNavigationDirection, alignment_element, input_base_styles,
-        render_action_button, render_text_input, should_navigate_history,
+        ActionButtonState, HistoryNavigationDirection, input_base_styles, render_action_button,
+        render_text_input, should_navigate_history,
     },
 };
 use anyhow::Context as _;
@@ -42,10 +42,7 @@ use std::{
     pin::pin,
     sync::Arc,
 };
-use ui::{
-    CommonAnimationExt, IconButtonShape, KeyBinding, Toggleable, Tooltip, prelude::*,
-    utils::SearchInputWidth,
-};
+use ui::{CommonAnimationExt, IconButtonShape, KeyBinding, Toggleable, Tooltip, prelude::*};
 use util::{ResultExt as _, paths::PathMatcher, rel_path::RelPath};
 use workspace::{
     DeploySearch, ItemNavHistory, NewSearch, ToolbarItemEvent, ToolbarItemLocation,
@@ -963,7 +960,7 @@ impl ProjectSearchView {
         } else {
             let search_options =
                 SearchOptions::from_settings(&EditorSettings::get_global(cx).search);
-            (search_options, false)
+            (search_options, true)
         };
 
         {
@@ -2193,16 +2190,9 @@ impl Render for ProjectSearchBar {
         let search = search.read(cx);
         let focus_handle = search.focus_handle(cx);
 
-        let container_width = window.viewport_size().width;
-        let input_width = SearchInputWidth::calc_width(container_width);
-
         let input_base_styles = |panel: InputPanel| {
-            input_base_styles(search.border_color_for(panel, cx), |div| match panel {
-                InputPanel::Query | InputPanel::Replacement => div.w(input_width),
-                InputPanel::Include | InputPanel::Exclude => div.flex_grow_1(),
-            })
+            input_base_styles(search.border_color_for(panel, cx), |div| div.flex_grow_1())
         };
-        let theme_colors = cx.theme().colors();
         let project_search = search.entity.read(cx);
         let limit_reached = project_search.search_state.limit_reached();
         let is_search_underway = project_search.pending_search.is_some();
@@ -2273,11 +2263,78 @@ impl Render for ProjectSearchBar {
                     )),
             );
 
-        let matches_column = h_flex()
-            .ml_1()
-            .pl_1p5()
-            .border_l_1()
-            .border_color(theme_colors.border_variant)
+        let match_summary = div()
+            .id("matches")
+            .min_w(rems_from_px(40.))
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .child(
+                        Label::new(match_text)
+                            .size(LabelSize::Small)
+                            .when(search.active_match_index.is_some(), |this| {
+                                this.color(Color::Disabled)
+                            }),
+                    )
+                    .when(is_search_underway, |this| {
+                        this.child(
+                            Icon::new(IconName::ArrowCircle)
+                                .color(Color::Accent)
+                                .size(IconSize::Small)
+                                .with_rotate_animation(2)
+                                .into_any_element(),
+                        )
+                    }),
+            )
+            .when(limit_reached, |this| {
+                this.tooltip(Tooltip::text(
+                    "Search Limits Reached\nTry narrowing your search",
+                ))
+            });
+
+        let filters_enabled = self
+            .active_project_search
+            .as_ref()
+            .map(|search| search.read(cx).filters_enabled)
+            .unwrap_or_default();
+        let replace_enabled = self
+            .active_project_search
+            .as_ref()
+            .map(|search| search.read(cx).replace_enabled)
+            .unwrap_or_default();
+
+        let is_collapsed = search.results_editor.read(cx).has_any_buffer_folded(cx);
+
+        let (icon, tooltip_label) = if is_collapsed {
+            (IconName::ChevronUpDown, "Expand All Search Results")
+        } else {
+            (IconName::ChevronDownUp, "Collapse All Search Results")
+        };
+
+        let expand_button = IconButton::new("project-search-collapse-expand", icon)
+            .shape(IconButtonShape::Square)
+            .tooltip({
+                let query_focus = query_focus.clone();
+                move |_, cx| {
+                    Tooltip::for_action_in(
+                        tooltip_label,
+                        &ToggleAllSearchResults,
+                        &query_focus.clone(),
+                        cx,
+                    )
+                }
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                if let Some(active_view) = &this.active_project_search {
+                    active_view.update(cx, |active_view, cx| {
+                        active_view.toggle_all_search_results(&ToggleAllSearchResults, window, cx);
+                    })
+                }
+            }));
+
+        let header_actions = h_flex()
+            .gap_1()
+            .child(match_summary)
             .child(render_action_button(
                 "project-search-nav-button",
                 IconName::ChevronLeft,
@@ -2300,114 +2357,43 @@ impl Render for ProjectSearchBar {
                 &SelectNextMatch,
                 query_focus.clone(),
             ))
-            .child(
-                div()
-                    .id("matches")
-                    .ml_2()
-                    .min_w(rems_from_px(40.))
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .child(
-                                Label::new(match_text)
-                                    .size(LabelSize::Small)
-                                    .when(search.active_match_index.is_some(), |this| {
-                                        this.color(Color::Disabled)
-                                    }),
-                            )
-                            .when(is_search_underway, |this| {
-                                this.child(
-                                    Icon::new(IconName::ArrowCircle)
-                                        .color(Color::Accent)
-                                        .size(IconSize::Small)
-                                        .with_rotate_animation(2)
-                                        .into_any_element(),
-                                )
-                            }),
-                    )
-                    .when(limit_reached, |this| {
-                        this.tooltip(Tooltip::text(
-                            "Search Limits Reached\nTry narrowing your search",
-                        ))
-                    }),
-            );
-
-        let mode_column = h_flex()
-            .gap_1()
-            .min_w_64()
-            .child(
-                IconButton::new("project-search-filter-button", IconName::Filter)
-                    .shape(IconButtonShape::Square)
-                    .tooltip(|_window, cx| {
-                        Tooltip::for_action("Toggle Filters", &ToggleFilters, cx)
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_filters(window, cx);
-                    }))
-                    .toggle_state(
-                        self.active_project_search
-                            .as_ref()
-                            .map(|search| search.read(cx).filters_enabled)
-                            .unwrap_or_default(),
-                    )
-                    .tooltip({
-                        let focus_handle = focus_handle.clone();
-                        move |_window, cx| {
-                            Tooltip::for_action_in(
-                                "Toggle Filters",
-                                &ToggleFilters,
-                                &focus_handle,
-                                cx,
-                            )
-                        }
-                    }),
-            )
             .child(render_action_button(
-                "project-search",
+                "project-search-new-button",
+                IconName::FileTextOutlined,
+                Default::default(),
+                "New Search",
+                &NewSearch,
+                query_focus.clone(),
+            ))
+            .child(render_action_button(
+                "project-search-filter-button",
+                IconName::Filter,
+                filters_enabled.then_some(ActionButtonState::Toggled),
+                "Toggle Filters",
+                &ToggleFilters,
+                focus_handle.clone(),
+            ))
+            .child(render_action_button(
+                "project-search-replace-button",
                 IconName::Replace,
-                self.active_project_search
-                    .as_ref()
-                    .map(|search| search.read(cx).replace_enabled)
-                    .and_then(|enabled| enabled.then_some(ActionButtonState::Toggled)),
+                replace_enabled.then_some(ActionButtonState::Toggled),
                 "Toggle Replace",
                 &ToggleReplace,
                 focus_handle.clone(),
             ))
-            .child(matches_column);
+            .child(expand_button);
 
-        let is_collapsed = search.results_editor.read(cx).has_any_buffer_folded(cx);
-
-        let (icon, tooltip_label) = if is_collapsed {
-            (IconName::ChevronUpDown, "Expand All Search Results")
-        } else {
-            (IconName::ChevronDownUp, "Collapse All Search Results")
-        };
-
-        let expand_button = IconButton::new("project-search-collapse-expand", icon)
-            .shape(IconButtonShape::Square)
-            .tooltip(move |_, cx| {
-                Tooltip::for_action_in(
-                    tooltip_label,
-                    &ToggleAllSearchResults,
-                    &query_focus.clone(),
-                    cx,
-                )
-            })
-            .on_click(cx.listener(|this, _, window, cx| {
-                if let Some(active_view) = &this.active_project_search {
-                    active_view.update(cx, |active_view, cx| {
-                        active_view.toggle_all_search_results(&ToggleAllSearchResults, window, cx);
-                    })
-                }
-            }));
-
-        let search_line = h_flex()
-            .pl_0p5()
+        let header_line = h_flex()
             .w_full()
-            .gap_2()
-            .child(expand_button)
-            .child(query_column)
-            .child(mode_column);
+            .justify_between()
+            .child(
+                Label::new("SEARCH")
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(header_actions);
+
+        let search_line = h_flex().w_full().gap_2().child(query_column);
 
         let replace_line = search.replace_enabled.then(|| {
             let replace_column = input_base_styles(InputPanel::Replacement).child(
@@ -2442,7 +2428,6 @@ impl Render for ProjectSearchBar {
             h_flex()
                 .w_full()
                 .gap_2()
-                .child(alignment_element())
                 .child(replace_column)
                 .child(replace_actions)
         });
@@ -2464,9 +2449,8 @@ impl Render for ProjectSearchBar {
                     this.next_history_query(action, window, cx)
                 }))
                 .child(render_text_input(&search.excluded_files_editor, None, cx));
-            let mode_column = h_flex()
+            let filter_actions = h_flex()
                 .gap_1()
-                .min_w_64()
                 .child(
                     IconButton::new("project-search-opened-only", IconName::FolderSearch)
                         .shape(IconButtonShape::Square)
@@ -2482,18 +2466,19 @@ impl Render for ProjectSearchBar {
                     focus_handle,
                 ));
 
-            h_flex()
+            v_flex()
                 .w_full()
-                .gap_2()
-                .child(alignment_element())
+                .gap_1()
                 .child(
                     h_flex()
-                        .w(input_width)
-                        .gap_2()
-                        .child(include)
-                        .child(exclude),
+                        .w_full()
+                        .justify_between()
+                        .child(Label::new("files to include"))
+                        .child(filter_actions),
                 )
-                .child(mode_column)
+                .child(include)
+                .child(Label::new("files to exclude").mt_1())
+                .child(exclude)
         });
 
         let mut key_context = KeyContext::default();
@@ -2572,6 +2557,7 @@ impl Render for ProjectSearchBar {
             })
             .on_action(cx.listener(Self::select_next_match))
             .on_action(cx.listener(Self::select_prev_match))
+            .child(header_line)
             .child(search_line)
             .children(query_error_line)
             .children(replace_line)
